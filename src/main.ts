@@ -1,12 +1,14 @@
-import OBR, { Item, Layer, Theme, buildShape, isImage } from "@owlbear-rodeo/sdk";
+import OBR, { Command, Item, Layer, Theme, buildPath, isImage } from "@owlbear-rodeo/sdk";
 import { lang, setLang, t } from "./i18n";
 
 const ID = "se.dod-initiativ";
 const ITEM_KEY = `${ID}/data`;
 const SCENE_KEY = `${ID}/state`;
-/** Sätts på den röda ringen runt en död varelse, med varelsens token-id som värde */
-const RING_KEY = `${ID}/dead-ring`;
-const DEAD_COLOR = "#8b0000";
+/** Sätts på det röda krysset över en död varelse, med varelsens token-id som värde */
+const CROSS_KEY = `${ID}/dead-cross`;
+/** Äldre versioner markerade döda varelser med en ring i stället för ett kryss */
+const LEGACY_RING_KEY = `${ID}/dead-ring`;
+const CROSS_COLOR = "#d00000";
 const DEFAULT_CARDS = 10;
 
 /** Sökväg till en fil i public/, oavsett om tillägget körs från / (dev) eller /dod-initiativ/ (GitHub Pages) */
@@ -26,7 +28,7 @@ interface Combatant {
   slots: Slot[];
   /** Död: ligger kvar i listan men får inga kort */
   dead?: boolean;
-  /** Lagret tokenen låg på innan den dog, så att den kan flyttas tillbaka */
+  /** Äldre versioner flyttade döda tokens till prop-lagret. Här sparades lagret de låg på innan. */
   layer?: Layer;
 }
 
@@ -275,65 +277,63 @@ async function changeCardCount(delta: number) {
 // ---------- Döda varelser ----------
 
 /**
- * Mörkröd ring runt en token. Den fästs vid tokenen så att den följer med när tokenen flyttas,
- * skalas om eller tas bort. Ringen ligger på prop-lagret precis ovanför den döda tokenen.
+ * Rött kryss över en token. Det fästs vid tokenen så att det följer med när tokenen flyttas,
+ * skalas om eller tas bort. Krysset ligger på attachment-lagret, ovanför tokenen.
  */
-function deathRing(item: Item, sceneDpi: number): Item {
+function deathCross(item: Item, sceneDpi: number): Item {
   let size = sceneDpi;
   let center = item.position;
   if (isImage(item)) {
     const factor = sceneDpi / item.grid.dpi;
     const width = item.image.width * factor * Math.abs(item.scale.x);
     const height = item.image.height * factor * Math.abs(item.scale.y);
-    size = Math.max(width, height);
+    size = Math.min(width, height);
     // Tokenens position är dess ankarpunkt (grid.offset), oftast mitten av bilden
     center = {
       x: item.position.x + (item.image.width / 2 - item.grid.offset.x) * factor * item.scale.x,
       y: item.position.y + (item.image.height / 2 - item.grid.offset.y) * factor * item.scale.y,
     };
   }
-  const stroke = Math.max(4, sceneDpi / 12);
-  return buildShape()
-    .shapeType("CIRCLE")
-    .width(size + stroke)
-    .height(size + stroke)
+  const half = size * 0.4;
+  return buildPath()
+    .commands([
+      [Command.MOVE, -half, -half],
+      [Command.LINE, half, half],
+      [Command.MOVE, half, -half],
+      [Command.LINE, -half, half],
+    ])
     .position(center)
-    .strokeColor(DEAD_COLOR)
-    .strokeWidth(stroke)
+    .strokeColor(CROSS_COLOR)
+    .strokeWidth(Math.max(4, sceneDpi / 10))
     .fillOpacity(0)
-    .layer("PROP")
+    .layer("ATTACHMENT")
     .attachedTo(item.id)
     .visible(item.visible)
     .locked(true)
     .disableHit(true)
-    .metadata({ [RING_KEY]: item.id })
+    .metadata({ [CROSS_KEY]: item.id })
     .build();
 }
 
-/** Markera varelser som döda: korten tas bort, tokenen flyttas till prop-lagret och får en röd ring */
+/** Markera varelser som döda: korten tas bort och tokenen får ett rött kryss. Den ligger kvar på sitt lager. */
 async function markDead(ids: string[]) {
   const targets = combatants.filter((item) => ids.includes(item.id) && !isDead(item));
   if (targets.length === 0) return;
   const sceneDpi = await OBR.scene.grid.getDpi();
-  const rings = targets.map((item) => deathRing(item, sceneDpi));
+  const crosses = targets.map((item) => deathCross(item, sceneDpi));
   await OBR.scene.items.updateItems(
     targets.map((item) => item.id),
     (items) => {
       for (const item of items) {
         const { slots } = data(item);
-        item.metadata[ITEM_KEY] = {
-          slots: slots.map(() => ({ ...EMPTY_SLOT })),
-          dead: true,
-          layer: item.layer,
-        } satisfies Combatant;
-        item.layer = "PROP";
+        item.metadata[ITEM_KEY] = { slots: slots.map(() => ({ ...EMPTY_SLOT })), dead: true } satisfies Combatant;
       }
     },
   );
-  await OBR.scene.items.addItems(rings);
+  await OBR.scene.items.addItems(crosses);
 }
 
-/** Återuppliva: tokenen flyttas tillbaka till sitt gamla lager och ringen försvinner. Korten delas ut nästa runda. */
+/** Återuppliva: krysset försvinner. Korten delas ut nästa runda. */
 async function revive(ids: string[]) {
   const targets = combatants.filter((item) => ids.includes(item.id) && isDead(item));
   if (targets.length === 0) return;
@@ -343,17 +343,19 @@ async function revive(ids: string[]) {
       for (const item of items) {
         const { slots, layer } = data(item);
         item.metadata[ITEM_KEY] = { slots } satisfies Combatant;
-        item.layer = layer ?? "CHARACTER";
+        // Tokens som dog i en äldre version ligger på prop-lagret och flyttas tillbaka
+        if (layer) item.layer = layer;
       }
     },
   );
-  // Ringen tas bort av removeOrphanRings när ändringen kommer tillbaka via onItemsChange
+  // Krysset tas bort av removeOrphanMarks när ändringen kommer tillbaka via onItemsChange
 }
 
-/** Tar bort ringar vars varelse inte längre är död, t.ex. när den tagits bort ur initiativet */
-async function removeOrphanRings(items: Item[]) {
+/** Tar bort kryss (och äldre ringar) vars varelse inte längre är död, t.ex. när den tagits bort ur initiativet */
+async function removeOrphanMarks(items: Item[]) {
   const dead = new Set(combatants.filter(isDead).map((item) => item.id));
-  const orphans = items.filter((item) => item.metadata[RING_KEY] !== undefined && !dead.has(item.metadata[RING_KEY] as string));
+  const owner = (item: Item) => (item.metadata[CROSS_KEY] ?? item.metadata[LEGACY_RING_KEY]) as string | undefined;
+  const orphans = items.filter((item) => owner(item) !== undefined && !dead.has(owner(item)!));
   if (orphans.length > 0) await OBR.scene.items.deleteItems(orphans.map((item) => item.id));
 }
 
@@ -546,7 +548,7 @@ function setupContextMenu() {
         filter: { roles: ["GM"], every: [...tokenLayers] },
       },
       {
-        // Döda varelser ligger på prop-lagret men ska också kunna tas bort ur initiativet
+        // Varelser som dog i en äldre version ligger på prop-lagret men ska också kunna tas bort ur initiativet
         icon: asset("remove.svg"),
         label: t.menuRemove,
         filter: { roles: ["GM"], every: [{ key: ["metadata", ITEM_KEY, "dead"], value: true }] },
@@ -620,7 +622,7 @@ function switchLanguage() {
 function onItemsChange(items: Item[]) {
   combatants = items.filter((item) => item.metadata[ITEM_KEY] !== undefined);
   render();
-  if (isGM) removeOrphanRings(items);
+  if (isGM) removeOrphanMarks(items);
 }
 
 function onSceneMetadataChange(metadata: Record<string, unknown>) {
